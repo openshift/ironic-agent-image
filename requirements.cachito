@@ -11,7 +11,7 @@
 # Note: this will fail CI checks (check-requirements.sh) and the downstream
 # Cachito build pipeline, so revert before submitting a PR.
 
-ironic-python-agent @ git+https://github.com/openshift/openstack-ironic-python-agent@0ade41bfc9f606cd3178095bca1962944273b801
+ironic-python-agent @ git+https://github.com/openshift/openstack-ironic-python-agent@f9cd3b2a58dea9ebf58221097075763ded5b080e
 
 # DIRECT DEPENDENCIES
 bcrypt===4.3.0
