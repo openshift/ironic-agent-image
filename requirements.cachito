@@ -40,6 +40,8 @@ zeroconf===0.147.1
 # This list should be kept as small as possible
 idna===3.10
 ifaddr===0.2.0
+# Required by WebOb on Python 3.13+; the RHEL 9 / Python 3.12 build skips it.
+legacy-cgi===2.6.4; python_version >= "3.13"
 oslo.i18n===6.5.1
 tzdata===2025.2
 urllib3===2.8.0
