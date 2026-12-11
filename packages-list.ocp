@@ -12,11 +12,11 @@ lshw
 mdadm
 nvme-cli
 parted
+patch
 podman
 psmisc
 @PYTHON_PACKAGE_PREFIX@-certifi >= 2020.12.5
 @PYTHON_PACKAGE_PREFIX@-charset-normalizer
-@PYTHON_PACKAGE_PREFIX@-cryptography >= 41.0.7
 @PYTHON_PACKAGE_PREFIX@-dateutil >= 2.7.0
 @PYTHON_PACKAGE_PREFIX@-dbus
 @PYTHON_PACKAGE_PREFIX@-debtcollector >= 3.0.0

@@ -1,0 +1,389 @@
+From f63f4d9dd6233aacbbbc995616c85872d749672e Mon Sep 17 00:00:00 2001
+From: Dmitry Tantsur <dtantsur@protonmail.com>
+Date: Fri, 11 Dec 2026 13:24:52 +0100
+Subject: [PATCH] [AI Dump] Support ML-DSA for generated TLS certificate
+
+Change-Id: I1d65733970fe22ef2833c12d9669f5ba05d0b58b
+Signed-off-by: Dmitry Tantsur <dtantsur@protonmail.com>
+---
+
+diff --git a/doc/source/install/index.rst b/doc/source/install/index.rst
+index b0cbe37..b2aa02e 100644
+--- a/doc/source/install/index.rst
++++ b/doc/source/install/index.rst
+@@ -176,6 +176,58 @@
+ 
+     ipa-tls-certificate-curve=p521
+ 
++tls_certificate_key_algorithm
++  Key algorithm to use for auto-generated TLS certificates. The default
++  ``ec`` value uses elliptic curve keys with the curve selected by
++  ``tls_certificate_curve``. The ``mldsa44``, ``mldsa65`` and ``mldsa87``
++  values use the post-quantum ML-DSA signature scheme (FIPS 204,
++  RFC 9881), which is designed to withstand attacks by quantum computers.
++  When a post-quantum algorithm is used, ``tls_certificate_curve`` is
++  ignored.
++  When not specified explicitly, defaults to the value of
++  ``ipa-tls-certificate-key-algorithm`` kernel command line argument.
++
++  **Algorithm comparison**:
++
++  * **ec**: classical elliptic curve keys (see ``tls_certificate_curve``),
++    smallest certificates (well under 1 KB) and broadest compatibility.
++  * **mldsa44** (ML-DSA-44): ~128-bit security (NIST level 2, comparable
++    to P-256), certificates of about 4 KB.
++  * **mldsa65** (ML-DSA-65): ~192-bit security (NIST level 3, comparable
++    to P-384), certificates of about 5.5 KB. **Recommended** post-quantum
++    choice for most deployments.
++  * **mldsa87** (ML-DSA-87): ~256-bit security (NIST level 5, comparable
++    to P-521), certificates of about 7.5 KB.
++
++  Example to use the post-quantum ML-DSA-65 algorithm:
++
++  .. code-block:: ini
++
++    [DEFAULT]
++    tls_certificate_key_algorithm = mldsa65
++
++  Or via kernel parameter::
++
++    ipa-tls-certificate-key-algorithm=mldsa65
++
++  .. note::
++     ML-DSA protects authentication against quantum computers. The
++     confidentiality of the traffic depends on the TLS 1.3 key exchange,
++     which already uses the hybrid post-quantum X25519MLKEM768 key
++     exchange by default with OpenSSL 3.5 or newer, whatever the
++     certificate type.
++
++  .. note::
++     Post-quantum algorithms can only be used with TLS 1.3, so all
++     clients (i.e. the Ironic conductors) must support it; setting
++     ``tls_min_version = 1.3`` (see `TLS Protocol Version Enforcement`_)
++     is recommended to enforce this. Generating the certificate requires
++     python-cryptography 49.0 or newer in the agent ramdisk, and the
++     OpenSSL library used by the Python ``ssl`` module must be version
++     3.5 or newer both in the agent ramdisk and on the Ironic conductor
++     side. Only use post-quantum algorithms if all parts of your
++     deployment satisfy these requirements.
++
+ .. note::
+    TLS 1.2 is enforced as the minimum version by default. Operators using
+    legacy infrastructure that only supports TLS 1.0 or 1.1 must upgrade
+diff --git a/ironic_python_agent/config.py b/ironic_python_agent/config.py
+index d55ac4e..6a8637a 100644
+--- a/ironic_python_agent/config.py
++++ b/ironic_python_agent/config.py
+@@ -121,9 +121,32 @@
+                     'enhanced security (~192-bit, equivalent to 7680-bit RSA) '
+                     'and better resistance to quantum computing attacks. '
+                     'P-521 provides maximum security (~256-bit) but with '
+-                    'larger certificates. Can be supplied as '
++                    'larger certificates. Only used when '
++                    'tls_certificate_key_algorithm is ec. Can be supplied as '
+                     '"ipa-tls-certificate-curve" kernel parameter.'),
+ 
++    cfg.StrOpt('tls_certificate_key_algorithm',
++               default=APARAMS.get('ipa-tls-certificate-key-algorithm',
++                                   'ec'),
++               choices=['ec', 'mldsa44', 'mldsa65', 'mldsa87'],
++               help='Key algorithm to use for auto-generated TLS '
++                    'certificates. The default "ec" value uses elliptic '
++                    'curve keys with the curve selected by the '
++                    'tls_certificate_curve option. The "mldsa44", '
++                    '"mldsa65" and "mldsa87" values use the post-quantum '
++                    'ML-DSA signature scheme (FIPS 204, the X.509 '
++                    'identifiers are defined in RFC 9881), which is '
++                    'designed to withstand attacks by quantum computers; '
++                    'in this case tls_certificate_curve is ignored. '
++                    'Post-quantum algorithms can only be used with TLS '
++                    '1.3. Generating them requires python-cryptography '
++                    '49.0 or newer, and the OpenSSL library used by the '
++                    'Python ssl module must be version 3.5 or newer in '
++                    'the agent ramdisk and on the Ironic conductor side '
++                    'connecting to it. Can be supplied as '
++                    '"ipa-tls-certificate-key-algorithm" kernel '
++                    'parameter.'),
++
+     cfg.StrOpt('advertise_host',
+                default=APARAMS.get('ipa-advertise-host', None),
+                help='The host to tell Ironic to reply and send '
+diff --git a/ironic_python_agent/tests/unit/test_tls_utils.py b/ironic_python_agent/tests/unit/test_tls_utils.py
+index ec3acb1..90899ab 100644
+--- a/ironic_python_agent/tests/unit/test_tls_utils.py
++++ b/ironic_python_agent/tests/unit/test_tls_utils.py
+@@ -15,17 +15,33 @@
+ import datetime
+ import ipaddress
+ import os
++import ssl
+ import tempfile
++import unittest
+ from unittest import mock
+ 
++from cryptography.exceptions import UnsupportedAlgorithm
+ from cryptography.hazmat import backends
+ from cryptography.hazmat.primitives.asymmetric import ec
++from cryptography.hazmat.primitives import hashes
+ from cryptography import x509
+ from oslo_config import cfg
+ 
+ from ironic_python_agent.tests.unit import base as ironic_agent_base
+ from ironic_python_agent import tls_utils
+ 
++
++def _mldsa_supported():
++    """Check whether this environment supports ML-DSA certificates."""
++    try:
++        tls_utils._create_mldsa_private_key('mldsa44')
++    except Exception:
++        return False
++    return True
++
++
++MLDSA_SUPPORTED = _mldsa_supported()
++
+ CONF = cfg.CONF
+ 
+ 
+@@ -53,6 +69,8 @@
+ 
+         cert = x509.load_pem_x509_certificate(result.encode(),
+                                               backends.default_backend())
++        # The default signature hash must not change
++        self.assertIsInstance(cert.signature_hash_algorithm, hashes.SHA512)
+         self.assertEqual([(x509.NameOID.COMMON_NAME, 'localhost')],
+                          [(item.oid, item.value) for item in cert.subject])
+         # Sanity check for validity range
+@@ -122,3 +140,84 @@
+         # Verify the certificate's public key uses P-521 curve
+         public_key = cert.public_key()
+         self.assertIsInstance(public_key.curve, ec.SECP521R1)
++
++    def test__create_private_key_ec_key_algorithm(self):
++        CONF.set_override('tls_certificate_key_algorithm', 'ec')
++        key = tls_utils._create_private_key(self.key_file)
++        self.assertIsInstance(key, ec.EllipticCurvePrivateKey)
++        # The default P-384 curve is used
++        self.assertIsInstance(key.curve, ec.SECP384R1)
++        self.assertTrue(os.path.exists(self.key_file))
++
++    @mock.patch.object(tls_utils, 'mldsa', None)
++    def test__create_private_key_mldsa_unsupported(self):
++        CONF.set_override('tls_certificate_key_algorithm', 'mldsa65')
++        self.assertRaises(RuntimeError, tls_utils._create_private_key,
++                          self.key_file)
++        self.assertFalse(os.path.exists(self.key_file))
++
++    def test__create_private_key_mldsa_unsupported_algorithm(self):
++        CONF.set_override('tls_certificate_key_algorithm', 'mldsa65')
++        fake_mldsa = mock.MagicMock()
++        # Mimic an OpenSSL build without ML-DSA support
++        fake_mldsa.MLDSA65PrivateKey.generate.side_effect = (
++            UnsupportedAlgorithm('no ML-DSA support'))
++        with mock.patch.object(tls_utils, 'mldsa', fake_mldsa):
++            self.assertRaisesRegex(RuntimeError, 'ML-DSA-65',
++                                   tls_utils._create_private_key,
++                                   self.key_file)
++        self.assertFalse(os.path.exists(self.key_file))
++
++    @unittest.skipUnless(MLDSA_SUPPORTED,
++                         'ML-DSA is not supported by this environment')
++    def test__create_private_key_mldsa_old_openssl(self):
++        CONF.set_override('tls_certificate_key_algorithm', 'mldsa65')
++        with mock.patch.object(ssl, 'OPENSSL_VERSION_INFO', (3, 0, 2)):
++            self.assertRaisesRegex(RuntimeError, 'OpenSSL 3.5',
++                                   tls_utils._create_private_key,
++                                   self.key_file)
++        self.assertFalse(os.path.exists(self.key_file))
++
++    @unittest.skipUnless(MLDSA_SUPPORTED,
++                         'ML-DSA is not supported by this environment')
++    def test__create_private_key_mldsa44(self):
++        CONF.set_override('tls_certificate_key_algorithm', 'mldsa44')
++        key = tls_utils._create_private_key(self.key_file)
++        self.assertIsInstance(key, tls_utils.mldsa.MLDSA44PrivateKey)
++        self.assertTrue(os.path.exists(self.key_file))
++
++    @unittest.skipUnless(MLDSA_SUPPORTED,
++                         'ML-DSA is not supported by this environment')
++    def test__create_private_key_mldsa65(self):
++        CONF.set_override('tls_certificate_key_algorithm', 'mldsa65')
++        key = tls_utils._create_private_key(self.key_file)
++        self.assertIsInstance(key, tls_utils.mldsa.MLDSA65PrivateKey)
++        self.assertTrue(os.path.exists(self.key_file))
++
++    @unittest.skipUnless(MLDSA_SUPPORTED,
++                         'ML-DSA is not supported by this environment')
++    def test__create_private_key_mldsa87(self):
++        CONF.set_override('tls_certificate_key_algorithm', 'mldsa87')
++        key = tls_utils._create_private_key(self.key_file)
++        self.assertIsInstance(key, tls_utils.mldsa.MLDSA87PrivateKey)
++        self.assertTrue(os.path.exists(self.key_file))
++
++    @unittest.skipUnless(MLDSA_SUPPORTED,
++                         'ML-DSA is not supported by this environment')
++    def test__generate_with_mldsa65(self):
++        CONF.set_override('tls_certificate_key_algorithm', 'mldsa65')
++        # The curve option must be ignored for non-EC algorithms
++        CONF.set_override('tls_certificate_curve', 'p521')
++        result = tls_utils._generate_tls_certificate(self.crt_file,
++                                                     self.key_file,
++                                                     'localhost', '127.0.0.1')
++        self.assertTrue(result.startswith("-----BEGIN CERTIFICATE-----\n"))
++        cert = x509.load_pem_x509_certificate(result.encode(),
++                                              backends.default_backend())
++        # Verify the certificate's public key uses ML-DSA-65
++        self.assertIsInstance(cert.public_key(),
++                              tls_utils.mldsa.MLDSA65PublicKey)
++        # ML-DSA hashes the content itself, no separate signature hash
++        self.assertIsNone(cert.signature_hash_algorithm)
++        # Sanity check: the certificate must be correctly self-signed
++        cert.verify_directly_issued_by(cert)
+diff --git a/ironic_python_agent/tls_utils.py b/ironic_python_agent/tls_utils.py
+index edfcd72..9d9515b 100644
+--- a/ironic_python_agent/tls_utils.py
++++ b/ironic_python_agent/tls_utils.py
+@@ -16,7 +16,9 @@
+ import datetime
+ import ipaddress
+ import os
++import ssl
+ 
++from cryptography.exceptions import UnsupportedAlgorithm
+ from cryptography.hazmat import backends
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from cryptography.hazmat.primitives import hashes
+@@ -27,19 +29,25 @@
+ from ironic_python_agent import config
+ from ironic_python_agent import netutils
+ 
++try:
++    from cryptography.hazmat.primitives.asymmetric import mldsa
++except ImportError:  # pragma: no cover
++    # ML-DSA support was added in python-cryptography 47, signing X.509
++    # certificates with it requires 49. Do not fail at import time to keep
++    # older installations working with the default key algorithm.
++    mldsa = None
++
+ 
+ LOG = log.getLogger(__name__)
+ CONF = config.CONF
+ 
+ 
+-def _create_private_key(output):
+-    """Create a new private key and write it to a file.
++def _create_ec_private_key():
++    """Create an elliptic curve private key.
+ 
+-    Using elliptic curve keys since they are 2x smaller than RSA ones of
+-    the same security. The curve used is determined by the
+-    tls_certificate_curve configuration option.
++    The curve is determined by the tls_certificate_curve configuration
++    option.
+ 
+-    :param output: Output file name.
+     :return: a private key object.
+     """
+     # Map configuration value to EC curve
+@@ -53,8 +61,77 @@
+     curve = curve_map[curve_name]
+     LOG.info('Generating TLS certificate with %s curve', curve_name.upper())
+     # Configurable curve selection with P-384 default (>256 bits)
+-    private_key = ec.generate_private_key(
++    return ec.generate_private_key(
+         curve, backends.default_backend())  # nosec B505
++
++
++def _create_mldsa_private_key(key_algorithm):
++    """Create a post-quantum ML-DSA private key.
++
++    :param key_algorithm: one of mldsa44, mldsa65 or mldsa87.
++    :return: a private key object.
++    :raises: RuntimeError if the requested algorithm is not supported by
++        the installed python-cryptography or OpenSSL.
++    """
++    if mldsa is None:
++        raise RuntimeError(
++            'The installed python-cryptography does not support the '
++            'post-quantum algorithms: version 49.0 or newer is required')
++
++    key_algorithms = {
++        'mldsa44': ('ML-DSA-44', mldsa.MLDSA44PrivateKey),
++        'mldsa65': ('ML-DSA-65', mldsa.MLDSA65PrivateKey),
++        'mldsa87': ('ML-DSA-87', mldsa.MLDSA87PrivateKey),
++    }
++    name, key_class = key_algorithms[key_algorithm]
++
++    # The private key is used by the Python ssl module to serve the API,
++    # and that can only handle ML-DSA certificates with OpenSSL 3.5 or
++    # newer. The Ironic conductors connecting to the agent have the same
++    # requirement on their side.
++    if ssl.OPENSSL_VERSION_INFO < (3, 5):
++        raise RuntimeError(
++            'The %s algorithm requires OpenSSL 3.5 or newer, but this '
++            'runtime uses %s (the same applies to the Ironic conductors '
++            'connecting to the agent)' % (name, ssl.OPENSSL_VERSION))
++
++    LOG.info('Generating TLS certificate with the post-quantum %s algorithm',
++             name)
++    try:
++        private_key = key_class.generate()
++        # Check that this python-cryptography can actually put the key into
++        # an X.509 certificate (supported since version 49.0, even though
++        # key generation itself works since 47.0).
++        x509.CertificateBuilder().public_key(private_key.public_key())
++    except TypeError as exc:
++        raise RuntimeError(
++            'Signing X.509 certificates with the %s algorithm requires '
++            'python-cryptography 49.0 or newer: %s' % (name, exc)) from exc
++    except UnsupportedAlgorithm as exc:
++        raise RuntimeError(
++            'The %s algorithm is not supported by the installed '
++            'python-cryptography/OpenSSL: %s' % (name, exc)) from exc
++
++    return private_key
++
++
++def _create_private_key(output):
++    """Create a new private key and write it to a file.
++
++    By default an elliptic curve key is used since it is 2x smaller than
++    an RSA one of the same security. The algorithm is determined by the
++    tls_certificate_key_algorithm configuration option, the curve by the
++    tls_certificate_curve configuration option.
++
++    :param output: Output file name.
++    :return: a private key object.
++    """
++    key_algorithm = CONF.tls_certificate_key_algorithm.lower()
++    if key_algorithm == 'ec':
++        private_key = _create_ec_private_key()
++    else:
++        private_key = _create_mldsa_private_key(key_algorithm)
++
+     pkey_bytes = private_key.private_bytes(
+         encoding=serialization.Encoding.PEM,
+         format=serialization.PrivateFormat.PKCS8,
+@@ -83,6 +160,12 @@
+ 
+     private_key = _create_private_key(private_key_output)
+ 
++    if isinstance(private_key, ec.EllipticCurvePrivateKey):
++        signature_hash = hashes.SHA512()
++    else:
++        # ML-DSA hashes the content itself and does not take a hash
++        signature_hash = None
++
+     subject = x509.Name([
+         x509.NameAttribute(x509.NameOID.COMMON_NAME, common_name),
+     ])
+@@ -100,7 +183,7 @@
+             .not_valid_before(not_valid_before)
+             .not_valid_after(not_valid_after)
+             .add_extension(alt_name, critical=True)
+-            .sign(private_key, hashes.SHA512(), backends.default_backend()))
++            .sign(private_key, signature_hash, backends.default_backend()))
+     pub_bytes = cert.public_bytes(serialization.Encoding.PEM)
+     with open(output, "wb") as f:
+         f.write(pub_bytes)
