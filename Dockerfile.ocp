@@ -47,4 +47,7 @@ RUN --mount=from=wheel-builder,source=/wheels,target=/wheels \
 
 COPY ironic-python-agent.conf /etc/ironic-python-agent/00-defaults.conf
 
+COPY pqc.diff /tmp/pqc.diff
+RUN patch -p1 -d /usr/lib/python3.12/site-packages < /tmp/pqc.diff
+
 ENTRYPOINT ["ironic-python-agent", "--config-dir", "/etc/ironic-python-agent"]
